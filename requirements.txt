@@ -1,0 +1,14 @@
+﻿numpy
+pandas
+scipy
+scikit-learn
+torch
+torchvision
+Pillow
+tqdm
+ftfy
+regex
+opencv-python
+matplotlib
+seaborn
+umap-learn
