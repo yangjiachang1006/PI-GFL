@@ -1,0 +1,3 @@
+path_clip,path_I3D,label
+data/ucf/clip/Abuse/Event__5.npy,data/ucf/i3d/Abuse/Event__5.npy,Abuse
+data/ucf/clip/Normal/Quiet__5.npy,data/ucf/i3d/Normal/Quiet__5.npy,Normal
