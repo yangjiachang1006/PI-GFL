@@ -1,3 +1,0 @@
-path_clip,path_I3D,label
-data/xd/test/clip/Event_label_B2-G-0__0.npy,data/xd/test/i3d/Event_label_B2-G-0__0.npy,B2-G-0
-data/xd/test/clip/Quiet_label_A__0.npy,data/xd/test/i3d/Quiet_label_A__0.npy,A
