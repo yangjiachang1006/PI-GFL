@@ -1,18 +1,19 @@
 import torch
+from torch import nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from model import CLIPVAD
 from utils.test_dataset import XDDataset
-from utils.tools import get_prompt_text
+from utils.tools import get_batch_mask, get_prompt_text
 import xd_option
 
 
-def test(model, testdataloader, maxlen, prompt_text, gt, gtsegments, gtlabels, device):
+def test(model, testdataloader, maxlen, prompt_text, gt, device):
     model.to(device)
     model.eval()
-
 
     with torch.no_grad():
         for i, item in enumerate(testdataloader):
@@ -60,6 +61,7 @@ def test(model, testdataloader, maxlen, prompt_text, gt, gtsegments, gtlabels, d
                     I3D_lengths[j] = temp_length
             I3D_lengths = I3D_lengths.to(int)
 
+            # 传递I3D特征给模型
             _, logits1, logits2 = model(visual, I3D_features, prompt_text, lengths, I3D_lengths)
 
             logits1 = logits1.reshape(logits1.shape[0] * logits1.shape[1], logits1.shape[2])
@@ -88,8 +90,7 @@ def test(model, testdataloader, maxlen, prompt_text, gt, gtsegments, gtlabels, d
     print("AUC1: ", ROC1, " AP1:", AP1)
     print("AUC2: ", ROC2, " AP2:", AP2)
 
-
-    return ROC1, AP2, 0
+    return ROC1, AP2, 0  # , averageMAP
 
 
 if __name__ == '__main__':
@@ -105,9 +106,8 @@ if __name__ == '__main__':
 
     prompt_text = get_prompt_text(label_map)
     gt = np.load(args.gt_path)
-    gtsegments = np.load(args.gt_segment_path, allow_pickle=True)
-    gtlabels = np.load(args.gt_label_path, allow_pickle=True)
 
+    # 创建模型时需要添加I3D相关参数
     model = CLIPVAD(
         num_class=args.classes_num,
         embed_dim=args.embed_dim,
@@ -119,11 +119,11 @@ if __name__ == '__main__':
         prompt_prefix=args.prompt_prefix,
         prompt_postfix=args.prompt_postfix,
         device=device,
-        i3d_input_dim=1024,
-        fusion_type='gate'
+        i3d_input_dim=1024,  # 默认I3D特征维度
+        fusion_type='attention'  # 方案A：Hebbian 可塑融合门
     )
 
-    model_param = torch.load(args.model_path)
+    model_param = torch.load(args.model_path, map_location=device, weights_only=True)
     model.load_state_dict(model_param)
 
-    test(model, test_loader, args.visual_length, prompt_text, gt, gtsegments, gtlabels, device)
+    test(model, test_loader, args.visual_length, prompt_text, gt, device)

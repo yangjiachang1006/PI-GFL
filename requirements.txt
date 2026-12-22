@@ -1,14 +1,12 @@
-﻿numpy
-pandas
-scipy
-scikit-learn
-torch
-torchvision
-Pillow
-tqdm
-ftfy
-regex
-opencv-python
-matplotlib
-seaborn
-umap-learn
+# Reference environment: Python 3.10
+torch==2.7.1
+torchvision==0.22.1
+numpy==2.2.6
+scipy==1.15.3
+pandas==2.3.3
+scikit-learn==1.7.2
+ftfy>=6.2
+regex>=2024.11.6
+packaging>=23
+tqdm>=4.66
+Pillow>=10

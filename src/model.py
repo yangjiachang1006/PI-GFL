@@ -36,6 +36,7 @@ class ResidualAttentionBlock(nn.Module):
         self.attn_mask = attn_mask
 
     def attention(self, x: torch.Tensor, padding_mask: torch.Tensor):
+        padding_mask = padding_mask.to(dtype=bool, device=x.device) if padding_mask is not None else None
         self.attn_mask = self.attn_mask.to(device=x.device) if self.attn_mask is not None else None
         return self.attn(x, x, x, need_weights=False, key_padding_mask=padding_mask, attn_mask=self.attn_mask)[0]
 
@@ -71,12 +72,16 @@ class TemporalDifferenceAttention(nn.Module):
 
     def forward(self, x):  # x: [B, T, D]
         B, T, D = x.shape
+        # 计算帧间差分
         x_padded = F.pad(x, (0, 0, 1, 0), mode='replicate')  # [B, T+1, D]
         frame_diff = x_padded[:, 1:] - x_padded[:, :-1]  # [B, T, D]
+        # 差分特征投影
         diff_features = self.diff_proj(frame_diff)
+        # 基于差分计算注意力权重
         attention_weights = self.attn_weights(diff_features)  # [B, T, 1]
         attention_weights = self.dropout(attention_weights)
         attention_weights = self.sigmoid(attention_weights)
+        # 加权融合原始特征和差分特征
         enhanced_features = x + attention_weights * diff_features
         return enhanced_features
 
@@ -86,6 +91,7 @@ class I3DProcessor(nn.Module):
         super().__init__()
         self.projection = nn.Linear(i3d_input_dim, visual_width)
 
+        # 单层自注意力就足够了
         self.self_attention = nn.MultiheadAttention(
             visual_width, num_heads, dropout=0.1, batch_first=True
         )
@@ -102,9 +108,11 @@ class I3DProcessor(nn.Module):
     def forward(self, x, lengths):
         x = self.projection(x.float())
 
+        # 自注意力 + 残差
         attn_out, _ = self.self_attention(x, x, x)
         x = self.layer_norm(x + attn_out)
 
+        # 前馈 + 残差
         ff_out = self.feed_forward(x)
         x = self.layer_norm(x + ff_out)
 
@@ -134,6 +142,10 @@ class CrossModalFusion(nn.Module):
             nn.Linear(visual_width, visual_width)
         )
 
+        # 融合层突触可塑性支路（ReZero 零初始化，初始恒等，不改变已有指标）
+        # 关键：保存/恢复 RNG 状态构造本模块，使其不消耗全局随机数，
+        # 从而下游层（fused_classifier / embeddings 等）的初始化与基线逐比特一致，
+        # 保证“加上它但 γ=0”时重训结果不被随机种子漂移污染。
         _cpu_rng = torch.get_rng_state()
         _cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         self.plastic_fusion = PlasticFusionResidual(visual_width)
@@ -150,22 +162,28 @@ class CrossModalFusion(nn.Module):
             fused_features: [B, T, D]
         """
         if self.fusion_type == 'concat':
+            # 简单拼接+MLP
             concat_feat = torch.cat([clip_features, i3d_features], dim=-1)
             fused = self.fusion_mlp(concat_feat)
 
         elif self.fusion_type == 'attention':
+            # 交叉注意力融合
             clip_feat = clip_features.permute(1, 0, 2)  # [T, B, D]
             i3d_feat = i3d_features.permute(1, 0, 2)  # [T, B, D]
 
+            # 自注意力
             clip_self, _ = self.clip_attn(clip_feat, clip_feat, clip_feat)
             i3d_self, _ = self.i3d_attn(i3d_feat, i3d_feat, i3d_feat)
 
+            # 交叉注意力
             clip_cross, _ = self.cross_attn(clip_self, i3d_self, i3d_self)
             i3d_cross, _ = self.cross_attn(i3d_self, clip_self, clip_self)
 
+            # 融合
             fused = (clip_cross + i3d_cross).permute(1, 0, 2)  # [B, T, D]
 
         elif self.fusion_type == 'gate':
+            # 门控融合
             concat_feat = torch.cat([clip_features, i3d_features], dim=-1)
             gate_weight = self.gate(concat_feat)  # [B, T, D]
             fused = gate_weight * clip_features + (1 - gate_weight) * i3d_features
@@ -173,6 +191,7 @@ class CrossModalFusion(nn.Module):
         else:  # 'add'
             fused = clip_features + i3d_features
 
+        # 在两条融合路径（attention/gate）之后统一挂可塑性残差；γ=0 时严格恒等
         fused = self.plastic_fusion(fused, lengths)
 
         return fused
@@ -190,8 +209,8 @@ class CLIPVAD(nn.Module):
                  prompt_prefix: int,
                  prompt_postfix: int,
                  device,
-                 i3d_input_dim: int,
-                 fusion_type: str
+                 i3d_input_dim: int,  # I3D特征维度
+                 fusion_type: str  # 融合方式
                  ):
         super().__init__()
 
@@ -204,6 +223,7 @@ class CLIPVAD(nn.Module):
         self.prompt_postfix = prompt_postfix
         self.device = device
 
+        # CLIP特征处理分支（原有）
         self.temporal = Transformer(
             width=visual_width,
             layers=visual_layers,
@@ -222,8 +242,11 @@ class CLIPVAD(nn.Module):
         self.linear = nn.Linear(visual_width, visual_width)
         self.gelu = QuickGELU()
 
+        # ===== NEW: register plastic adjacency =====
         self.plastic_adj = PlasticAdjacency(feat_dim=visual_width)
-        self.beta_prior = nn.Parameter(torch.tensor(0.30))
+        # 与时间先验融合的权重（可调参）
+        self.beta_prior = nn.Parameter(torch.tensor(0.30))  # A_final = (1-β)A_plastic + β * disAdj_norm
+        # ===== END NEW =====
 
         self.mlp1 = nn.Sequential(OrderedDict([
             ("c_fc", nn.Linear(visual_width, visual_width * 4)),
@@ -237,15 +260,19 @@ class CLIPVAD(nn.Module):
         ]))
         self.classifier = nn.Linear(visual_width, 1)
 
+        # I3D特征处理分支（新增）
         self.i3d_processor = I3DProcessor(
             i3d_input_dim=i3d_input_dim,
             visual_width=visual_width,
         )
 
+            # 跨模态融合模块
         self.cross_modal_fusion = CrossModalFusion(visual_width, fusion_type)
 
+            # 融合后的分类器
         self.fused_classifier = nn.Linear(visual_width, 1)
 
+        # CLIP模型
         self.clipmodel, _ = clip.load("ViT-B/16", device)
         for clip_param in self.clipmodel.parameters():
             clip_param.requires_grad = False
@@ -312,16 +339,21 @@ class CLIPVAD(nn.Module):
         x, _ = self.temporal((images, None))
         x = x.permute(1, 0, 2)
 
-        adj = self.adj4(x, lengths)
-        disadj = self.disAdj(x.shape[0], x.shape[1])
+        adj = self.adj4(x, lengths)  # 相似度初始图
+        disadj = self.disAdj(x.shape[0], x.shape[1])  # 时间先验图
 
+        # ===== NEW: 神经可塑性更新（在相似度图上做K步可塑性迭代）=====
         A_plastic = self.plastic_adj(x, adj, lengths)  # [B,T,T]
 
+        # 先把 disadj 行归一化，便于凸组合
         disadj_norm = torch.softmax(disadj, dim=-1)
 
+        # 与时间先验做凸组合：A_final = (1-β)A_plastic + β*disadj_norm
         beta = torch.clamp(self.beta_prior, 0.0, 1.0)
         A_final = (1.0 - beta) * A_plastic + beta * disadj_norm
+        # ===== END NEW =====
 
+        # 后续GCN保持不变，但把相似度通路的adj换成 A_final
         x1_h = self.gelu(self.gc1(x, A_final))
         x2_h = self.gelu(self.gc3(x, disadj))
         x1 = self.gelu(self.gc2(x1_h, adj))
@@ -358,26 +390,33 @@ class CLIPVAD(nn.Module):
             lengths: CLIP特征长度
             i3d_lengths: I3D特征长度（可选）
         """
+        # 编码CLIP特征
         visual_features = self.encode_video(visual, None, lengths)
 
         i3d_encoded, i3d_logits = self.i3d_processor(i3d_features, i3d_lengths)
 
+            # 跨模态融合
         fused_features = self.cross_modal_fusion(visual_features, i3d_encoded, lengths)
 
+            # 融合特征的异常分数
         logits1_clip = self.classifier(visual_features + self.mlp2(visual_features))
         logits1_fused = self.fused_classifier(fused_features)
 
+            # 组合异常分数（可调权重）
         alpha_clip, alpha_i3d, alpha_fused = 0.4, 0.3, 0.3
         logits1 = alpha_clip * logits1_clip + alpha_i3d * i3d_logits + alpha_fused * logits1_fused
 
+            # 使用融合特征进行后续处理
         final_features = fused_features
 
+        # 语义异常分数计算（保持原有逻辑）
         center = final_features.mean(dim=1, keepdim=True)
         deviation = 1 - F.cosine_similarity(final_features, center.expand_as(final_features), dim=-1)
         alpha = 0.05
         logits1 = logits1.squeeze(-1) + alpha * deviation
         logits1 = logits1.unsqueeze(-1)
 
+        # 文本特征编码（保持原有逻辑）
         text_features_ori = self.encode_textprompt(text)
         text_features_skip = text_features_ori
         text_features = text_features_ori

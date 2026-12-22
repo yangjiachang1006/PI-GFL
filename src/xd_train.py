@@ -76,21 +76,19 @@ def clip_contrastive_loss(anchor_feats, positive_feats, temperature=0.1):
 
 def train(model, train_loader, test_loader, args, label_map: dict, device,
           contrastive_weight=1.0, frame_weight=0.1,
-          plastic_warmup_epochs=2):
+          plastic_warmup_epochs=2):  # ⬅ 前 N 轮冻结可塑性支路（与基线一致），之后解冻
     model.to(device)
 
     gt = np.load(args.gt_path)
-    gtsegments = np.load(args.gt_segment_path, allow_pickle=True)
-    gtlabels = np.load(args.gt_label_path, allow_pickle=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     scheduler = MultiStepLR(optimizer, args.scheduler_milestones, args.scheduler_rate)
     prompt_text = get_prompt_text(label_map)
-    ap_best = 0
+    ap_best = -1.0
     epoch = 0
 
     if args.use_checkpoint == True:
-        checkpoint = torch.load(args.checkpoint_path)
+        checkpoint = torch.load(args.checkpoint_path, map_location=device, weights_only=True)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         epoch = checkpoint['epoch']
@@ -98,12 +96,17 @@ def train(model, train_loader, test_loader, args, label_map: dict, device,
         print("checkpoint info:")
         print("epoch:", epoch + 1, " ap:", ap_best)
 
+    batches = len(train_loader)
+    if not batches:
+        raise ValueError("No training batches. Check labels and reduce --batch-size.")
     for e in range(args.max_epoch):
         model.train()
+        # 可塑性支路 warmup：前 plastic_warmup_epochs 轮冻结（γ=0，与基线一致），之后解冻
         freeze_plastic = e < plastic_warmup_epochs
         model.set_plastic_trainable(not freeze_plastic)
         if e == 0 or e == plastic_warmup_epochs:
             print(f'[plastic] epoch {e + 1}: branch {"FROZEN" if freeze_plastic else "TRAINABLE"}')
+        evaluated = False
         loss_total1 = 0
         loss_total2 = 0
         for i, item in enumerate(train_loader):
@@ -115,6 +118,8 @@ def train(model, train_loader, test_loader, args, label_map: dict, device,
             I3D_features = I3D_features.to(device)
             I3D_lengths = I3D_lengths.to(device)
 
+
+            # 传递I3D特征给模型
             text_features, logits1, logits2 = model(visual_feat, I3D_features, prompt_text, feat_lengths, I3D_lengths)
 
             loss1 = CLAS2(logits1, text_labels, feat_lengths, device)
@@ -130,11 +135,13 @@ def train(model, train_loader, test_loader, args, label_map: dict, device,
                 loss3 += torch.abs(text_feature_normal @ text_feature_abr)
             loss3 = loss3 / 6
 
+            # === 帧级伪标签损失 ===
             with torch.no_grad():
                 pseudo_labels = generate_adaptive_pseudo_labels(logits1, feat_lengths, alpha=1.0)
             logits1_flat = logits1.squeeze(-1)
             frame_loss = F.binary_cross_entropy_with_logits(logits1_flat, pseudo_labels)
 
+            # === 对比损失（基于增强）===
             with torch.no_grad():
                 shuffled = visual_feat.clone()
                 for b in range(shuffled.size(0)):
@@ -160,18 +167,20 @@ def train(model, train_loader, test_loader, args, label_map: dict, device,
             loss.backward()
             optimizer.step()
             step += i * train_loader.batch_size
-            if step % 4800 == 0 and step != 0:
+            # Short runs may end before the first scheduled evaluation.
+            if (step % 4800 == 0 and step != 0) or (i + 1 == batches and not evaluated):
                 print(f'epoch: {e + 1} | step: {step} | '
                       f'loss1: {loss_total1 / (i + 1):.4f} | '
                       f'loss2: {loss_total2 / (i + 1):.4f} | '
                       f'loss3: {loss3.item():.4f} | '
                       f'contrastive_loss: {contrastive_loss.item():.4f} | '
                       f'frame_loss: {frame_loss.item():.4f}')
-                AUC, AP, mAP = test(model, test_loader, args.visual_length, prompt_text, gt, gtsegments, gtlabels,
+                AUC, AP, mAP = test(model, test_loader, args.visual_length, prompt_text, gt,
                                     device)
 
+                evaluated = True
                 if AP > ap_best:
-                    ap_best = AP
+                    ap_best = float(AP)
                     checkpoint = {
                         'epoch': e,
                         'model_state_dict': model.state_dict(),
@@ -182,10 +191,10 @@ def train(model, train_loader, test_loader, args, label_map: dict, device,
 
         scheduler.step()
 
-        checkpoint = torch.load(args.checkpoint_path)
+        checkpoint = torch.load(args.checkpoint_path, map_location=device, weights_only=True)
         model.load_state_dict(checkpoint['model_state_dict'])
 
-    checkpoint = torch.load(args.checkpoint_path)
+    checkpoint = torch.load(args.checkpoint_path, map_location=device, weights_only=True)
     torch.save(checkpoint['model_state_dict'], args.model_path)
 
 
@@ -208,6 +217,8 @@ if __name__ == '__main__':
     device = "cuda" if torch.cuda.is_available() else "cpu"
     args = xd_option.parser.parse_args()
     setup_seed(args.seed)
+    for path in (args.model_path, args.checkpoint_path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
     label_map = dict(
         {'A': 'normal',
@@ -224,6 +235,7 @@ if __name__ == '__main__':
     test_dataset = XDDataset(args.visual_length, args.test_list, True, label_map)
     test_loader = DataLoader(test_dataset, batch_size=1, shuffle=False)
 
+    # 创建模型时添加I3D相关参数
     model = CLIPVAD(
         num_class=args.classes_num,
         embed_dim=args.embed_dim,
@@ -235,8 +247,8 @@ if __name__ == '__main__':
         prompt_prefix=args.prompt_prefix,
         prompt_postfix=args.prompt_postfix,
         device=device,
-        i3d_input_dim=1024, 
-        fusion_type='attention'  
+        i3d_input_dim=1024,  # 默认I3D特征维度
+        fusion_type='attention'  # 方案A：Hebbian 可塑融合门
     )
 
     train(model, train_loader, test_loader, args, label_map, device)
